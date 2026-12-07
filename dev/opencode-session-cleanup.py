@@ -7,17 +7,22 @@ anything. Pass --force to actually delete.
 Cutoff uses session.time_updated (last touched). A session created long ago but
 updated recently is kept.
 
-Cascade chain (all via ON DELETE CASCADE foreign keys, requires PRAGMA
-foreign_keys = ON which this script sets):
+Targets BOTH session tables (opencode v2 dual schema). All via ON DELETE
+CASCADE foreign keys, requires PRAGMA foreign_keys = ON which this script sets:
 
-    DELETE FROM session
-      -> message          (FK session_id -> session.id, CASCADE)
-         -> part          (FK message_id -> message.id, CASCADE)
-      -> session_message (FK session_id -> session.id, CASCADE)
-      -> session_input   (FK session_id -> session.id, CASCADE)
-      -> session_context_epoch (FK session_id -> session.id, CASCADE)
-      -> todo            (FK session_id -> session.id, CASCADE)
-      -> session_share   (FK session_id -> session.id, CASCADE)
+    DELETE FROM session        (legacy v1 table)
+      -> message               (FK session_id -> session.id, CASCADE)
+         -> part               (FK message_id -> message.id, CASCADE)
+      -> todo                  (FK session_id -> session.id, CASCADE)
+      -> session_share         (FK session_id -> session.id, CASCADE)
+    DELETE FROM session_v2     (v2 table)
+      -> session_message       (FK session_id -> session_v2.id, CASCADE)
+         -> session_part       (FK message_id -> session_message.id, CASCADE)
+      -> session_part          (FK session_id -> session_v2.id, CASCADE)
+      -> instruction_entry     (FK session_id -> session_v2.id, CASCADE)
+      -> instruction_state     (FK session_id -> session_v2.id, CASCADE)
+      -> session_inbox         (FK session_id -> session_v2.id, CASCADE)
+      -> blob_ref              (FK session_id -> session_v2.id, CASCADE)
 
 The event_sequence and event tables use aggregate_id = session.id but have NO
 foreign key to session, so they do NOT cascade. This script deletes them
@@ -56,19 +61,26 @@ DEFAULT_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 MC_DEFAULT_DB = os.path.expanduser("~/.local/share/cortexkit/magic-context/context.db")
 MC_SENTINEL_PROJECT_PATH = "__global__"
 
-# Tables that cascade-delete via session_id FK — shown for reporting only.
-# Includes both legacy (message, part, todo) and current (session_message,
-# session_part) table names. Missing tables are skipped at runtime.
-CASCADE_DEPENDENTS = {
-    "session_message": "session_id",
+# Legacy (v1) tables that cascade-delete when a `session` row is deleted.
+# Shown for reporting only; missing tables are skipped at runtime.
+LEGACY_CASCADE_DEPENDENTS = {
     "message": "session_id",
     "part": "session_id",
-    "session_part": "session_id",
-    "session_context_epoch": "session_id",
-    "session_input": "session_id",
     "todo": "session_id",
     "session_share": "session_id",
-    "session_v2": "id",
+    "session_context_epoch": "session_id",
+    "session_input": "session_id",
+}
+
+# v2 tables that cascade-delete when a `session_v2` row is deleted.
+# Shown for reporting only; missing tables are skipped at runtime.
+V2_CASCADE_DEPENDENTS = {
+    "session_message": "session_id",
+    "session_part": "session_id",
+    "instruction_entry": "session_id",
+    "instruction_state": "session_id",
+    "session_inbox": "session_id",
+    "blob_ref": "session_id",
 }
 
 # event_sequence has no FK to session but its aggregate_id = session.id.
@@ -159,8 +171,14 @@ def sync_magic_context(conn_oc, mc_path, args, force, pending_deletes=None):
     # sessions are not yet deleted, so subtract the pending set to preview the
     # post-deletion state.
     cur = conn_oc.cursor()
-    cur.execute("SELECT id FROM session")
-    opencode_sessions = {row[0] for row in cur.fetchall()} - set(pending_deletes or ())
+    opencode_sessions = set()
+    for table in ("session", "session_v2"):
+        try:
+            cur.execute(f"SELECT id FROM {table}")
+            opencode_sessions.update(row[0] for row in cur.fetchall())
+        except sqlite3.OperationalError:
+            pass
+    opencode_sessions -= set(pending_deletes or ())
 
     # Get all session_ids in MC's session_projects
     mc_cur.execute("SELECT DISTINCT session_id FROM session_projects")
@@ -426,61 +444,100 @@ def main() -> int:
         return 0
 
     # Original opencode.db mode
+    existing_tables = {row[0] for row in cur.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall()}
+    has_v2 = "session_v2" in existing_tables
+    cascade_count = sum(
+        1 for t in list(LEGACY_CASCADE_DEPENDENTS) + list(V2_CASCADE_DEPENDENTS)
+        if t in existing_tables
+    )
+
     cur.execute("SELECT COUNT(*) FROM session")
     all_sessions = cur.fetchone()[0]
 
     cur.execute("SELECT COUNT(*) FROM session WHERE time_updated < ?", (cutoff_ms,))
-    to_delete = cur.fetchone()[0]
+    legacy_stale = cur.fetchone()[0]
+    v2_stale = 0
+    if has_v2:
+        cur.execute("SELECT COUNT(*) FROM session_v2 WHERE time_updated < ?", (cutoff_ms,))
+        v2_stale = cur.fetchone()[0]
 
     print(f"Database:      {args.db}")
     print(f"Cutoff:        time_updated < 30 days ago ({cutoff_human})")
     print(f"Mode:          {'DELETE' if args.force else 'DRY-RUN (no changes)'}")
-    print(f"Total sessions: {all_sessions}")
-    print(f"To delete:     {to_delete}")
+    print(f"Total sessions (legacy table): {all_sessions}")
+    print(f"Stale sessions (legacy session): {legacy_stale}")
+    if has_v2:
+        print(f"Stale sessions (session_v2):     {v2_stale}")
     print()
-    existing_tables = {row[0] for row in cur.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
-    ).fetchall()}
-    cascade_count = sum(1 for t in CASCADE_DEPENDENTS if t in existing_tables)
 
     print("Dependent rows that will cascade-delete (via session_id FK):")
 
-    subquery = "SELECT id FROM session WHERE time_updated < ?"
-    for table, col in CASCADE_DEPENDENTS.items():
+    legacy_sub = "SELECT id FROM session WHERE time_updated < ?"
+    for table, col in LEGACY_CASCADE_DEPENDENTS.items():
         if table not in existing_tables:
             continue
-        cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({subquery})", (cutoff_ms,))
-        print(f"  {table}: {cur.fetchone()[0]}")
+        cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({legacy_sub})", (cutoff_ms,))
+        print(f"  {table} (legacy): {cur.fetchone()[0]}")
+    if has_v2:
+        v2_sub = "SELECT id FROM session_v2 WHERE time_updated < ?"
+        for table, col in V2_CASCADE_DEPENDENTS.items():
+            if table not in existing_tables:
+                continue
+            cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({v2_sub})", (cutoff_ms,))
+            print(f"  {table} (v2): {cur.fetchone()[0]}")
 
     print()
     print("Dependent rows with no FK to session (deleted explicitly to prevent orphans):")
     for table, col in AGGREGATE_DEPENDENTS.items():
         if table not in existing_tables:
             continue
-        cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({subquery})", (cutoff_ms,))
-        print(f"  {table}: {cur.fetchone()[0]}")
+        cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({legacy_sub})", (cutoff_ms,))
+        n = cur.fetchone()[0]
+        if has_v2:
+            v2_sub = "SELECT id FROM session_v2 WHERE time_updated < ?"
+            cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({v2_sub})", (cutoff_ms,))
+            n += cur.fetchone()[0]
+        print(f"  {table}: {n}")
     # event cascades from event_sequence, report it too (only if both tables exist)
     if "event" in existing_tables and "event_sequence" in existing_tables:
+        agg_sub = legacy_sub
+        agg_params = (cutoff_ms,)
+        if has_v2:
+            agg_sub = legacy_sub + " UNION SELECT id FROM session_v2 WHERE time_updated < ?"
+            agg_params = (cutoff_ms, cutoff_ms)
         cur.execute(
             f"SELECT COUNT(*) FROM event WHERE aggregate_id IN "
-            f"(SELECT aggregate_id FROM event_sequence WHERE aggregate_id IN ({subquery}))",
-            (cutoff_ms,),
+            f"(SELECT aggregate_id FROM event_sequence WHERE aggregate_id IN ({agg_sub}))",
+            agg_params,
         )
         print(f"  event (cascades from event_sequence): {cur.fetchone()[0]}")
 
-    if args.list and to_delete > 0:
+    if args.list and (legacy_stale > 0 or v2_stale > 0):
         print()
-        print(f"Sessions to delete ({to_delete}):")
-        cur.execute(
-            "SELECT id, title, datetime(time_updated/1000, 'unixepoch'), directory "
-            "FROM session WHERE time_updated < ? ORDER BY time_updated ASC",
-            (cutoff_ms,),
-        )
-        for sid, title, when, directory in cur.fetchall():
+        print(f"Sessions to delete (legacy {legacy_stale}, v2 {v2_stale}):")
+        if has_v2:
+            cur.execute(
+                "SELECT 'legacy', id, title, datetime(time_updated/1000, 'unixepoch'), directory "
+                "FROM session WHERE time_updated < ? "
+                "UNION ALL "
+                "SELECT 'v2', id, title, datetime(time_updated/1000, 'unixepoch'), directory "
+                "FROM session_v2 WHERE time_updated < ? "
+                "ORDER BY 3 ASC",
+                (cutoff_ms, cutoff_ms),
+            )
+        else:
+            cur.execute(
+                "SELECT 'legacy', id, title, datetime(time_updated/1000, 'unixepoch'), directory "
+                "FROM session WHERE time_updated < ? ORDER BY 3 ASC",
+                (cutoff_ms,),
+            )
+        for src, sid, title, when, directory in cur.fetchall():
             title_short = (title or "").strip().replace("\n", " ")
             if len(title_short) > 80:
                 title_short = title_short[:77] + "..."
-            print(f"  {when}  {sid:<36}  {title_short}")
+            print(f"  [{src:>6}] {when}  {sid:<36}  {title_short}")
             if directory:
                 print(f"           {directory}")
 
@@ -489,7 +546,12 @@ def main() -> int:
     mc_db_path = args.mc_db if args.mc_db else MC_DEFAULT_DB
 
     if not args.force:
-        cur.execute("SELECT id FROM session WHERE time_updated < ?", (cutoff_ms,))
+        pending_sub = "SELECT id FROM session WHERE time_updated < ?"
+        pending_params = (cutoff_ms,)
+        if has_v2:
+            pending_sub += " UNION SELECT id FROM session_v2 WHERE time_updated < ?"
+            pending_params = (cutoff_ms, cutoff_ms)
+        cur.execute(pending_sub, pending_params)
         pending_deletes = {row[0] for row in cur.fetchall()}
         _, _, _, mc_conn = sync_magic_context(
             conn, mc_db_path, args, force=False, pending_deletes=pending_deletes
@@ -505,13 +567,23 @@ def main() -> int:
     print()
     print("Deleting...")
 
-    # Collect session IDs to delete before starting the transaction.
-    cur.execute("SELECT id FROM session WHERE time_updated < ?", (cutoff_ms,))
-    stale_session_ids = [row[0] for row in cur.fetchall()]
+    # Collect session IDs to delete (union of legacy and v2 tables) before
+    # starting the transaction.
+    stale_sub = "SELECT id FROM session WHERE time_updated < ?"
+    stale_params = (cutoff_ms,)
+    if has_v2:
+        stale_sub += " UNION SELECT id FROM session_v2 WHERE time_updated < ?"
+        stale_params = (cutoff_ms, cutoff_ms)
+    cur.execute(stale_sub, stale_params)
+    stale_session_ids = sorted({row[0] for row in cur.fetchall()})
     total_to_delete = len(stale_session_ids)
 
     if total_to_delete == 0:
         print("Nothing to delete.")
+        if args.vacuum:
+            print("Running VACUUM anyway (this may take a while on a large DB)...")
+            conn.execute("VACUUM")
+            print("VACUUM done.")
         conn.close()
         return 0
 
@@ -522,32 +594,40 @@ def main() -> int:
     deleted_events = 0
     if "event_sequence" in existing_tables:
         deleted_events = conn.execute(
-            f"DELETE FROM event_sequence WHERE aggregate_id IN ({subquery})",
-            (cutoff_ms,),
+            f"DELETE FROM event_sequence WHERE aggregate_id IN ({stale_sub})",
+            stale_params,
         ).rowcount
     print(f"  event_sequence: {deleted_events} rows (event cascades)")
 
     # Delete sessions in batches with progress reporting.
-    # Cascading dependents (message, part, todo, session_share, etc.) are
-    # removed automatically by ON DELETE CASCADE foreign keys.
+    # Cascading dependents (message, part, todo, session_share, and the v2
+    # session_message/session_part/instruction_*/session_inbox/blob_ref chain)
+    # are removed automatically by ON DELETE CASCADE foreign keys.
     BATCH_SIZE = 100
     total_deleted = 0
+    legacy_rows = 0
+    v2_rows = 0
     start_time = time.time()
 
     for i in range(0, total_to_delete, BATCH_SIZE):
         batch = stale_session_ids[i:i + BATCH_SIZE]
         placeholders = ",".join("?" * len(batch))
-        deleted = conn.execute(
+        legacy_rows += conn.execute(
             f"DELETE FROM session WHERE id IN ({placeholders})",
             batch,
         ).rowcount
-        total_deleted += deleted
+        if has_v2:
+            v2_rows += conn.execute(
+                f"DELETE FROM session_v2 WHERE id IN ({placeholders})",
+                batch,
+            ).rowcount
+        total_deleted += len(batch)
         elapsed = time.time() - start_time
         pct = total_deleted / total_to_delete * 100
         rate = total_deleted / elapsed if elapsed > 0 else 0
         remaining = (total_to_delete - total_deleted) / rate if rate > 0 else 0
         print(
-            f"\r  session: {total_deleted}/{total_to_delete} ({pct:.0f}%) "
+            f"\r  sessions: {total_deleted}/{total_to_delete} ({pct:.0f}%) "
             f"{elapsed:.0f}s elapsed, ~{remaining:.0f}s remaining "
             f"({cascade_count} tables cascade)",
             file=sys.stderr, end="", flush=True,
@@ -558,7 +638,8 @@ def main() -> int:
     conn.execute("COMMIT")
     elapsed_total = time.time() - start_time
     print(
-        f"Deleted {total_deleted} sessions in {elapsed_total:.1f}s "
+        f"Deleted {total_deleted} sessions ({legacy_rows} legacy rows, "
+        f"{v2_rows} v2 rows) in {elapsed_total:.1f}s "
         f"({cascade_count} tables cascade)."
     )
 
