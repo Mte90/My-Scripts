@@ -39,6 +39,17 @@ and dead projects (projects with no remaining sessions).
 Note: opencode.db is a live WAL database. If opencode is running, the DELETE may
 wait on locks (busy_timeout=30s). Prefer running this while opencode is closed.
 
+Version detection / v1 purge:
+    Detects the installed opencode version via `opencode --version` (falling
+    back to schema inspection: a session_v2 table implies v2+). When opencode
+    v2+ is detected, the legacy v1 `session` table is purged properly: rows
+    mirrored in session_v2 are deleted regardless of age (the v2 copy is
+    authoritative), while v1-only rows keep following the 30-day cutoff so
+    fresh sessions that exist only in the legacy table are never lost.
+    event_sequence/event rows and the magic-context sync only touch sessions
+    that cease to exist entirely (no surviving row in either table).
+    Disable the purge with --no-purge-v1.
+
 --magic-context mode:
 Purges data from the magic-context knowledge DB (~/.local/share/cortexkit/magic-context/context.db)
 for projects not touched in > N days. Uses project_path keys (opaque strings like
@@ -53,7 +64,9 @@ first, then project-scoped rows, all in one transaction when --force is given.
 """
 import argparse
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -293,6 +306,27 @@ def sync_magic_context(conn_oc, mc_path, args, force, pending_deletes=None):
     return len(orphan_sessions), len(dead_projects), table_counts, mc_conn
 
 
+def detect_opencode_version(has_v2):
+    """Detect the installed opencode major version.
+
+    Prefers `opencode --version`; falls back to schema evidence (a session_v2
+    table implies v2+). Returns (major, label) with label for the report.
+    """
+    try:
+        out = subprocess.run(
+            ["opencode", "--version"], capture_output=True, text=True, timeout=10
+        )
+        m = re.search(r"v(\d+)", out.stdout)
+        if m:
+            major = int(m.group(1))
+            return major, f"v{major} (from `opencode --version`)"
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+    major = 2 if has_v2 else 1
+    schema_hint = "session_v2 present" if has_v2 else "session_v2 absent"
+    return major, f"v{major}+ (inferred from schema: {schema_hint})"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -304,6 +338,7 @@ def main() -> int:
     parser.add_argument("--force", action="store_true", help="Actually delete. Without this flag, runs in dry-run mode.")
     parser.add_argument("--vacuum", action="store_true", help="Run VACUUM after deletion to reclaim disk space (slow on large DBs).")
     parser.add_argument("--list", action="store_true", help="Print the list of sessions that would be deleted.")
+    parser.add_argument("--no-purge-v1", action="store_true", help="Disable the legacy v1 purge even when opencode v2+ is detected (legacy table then follows the 30-day cutoff only).")
     parser.add_argument("--magic-context", action="store_true", help="Target magic-context knowledge DB instead of opencode.db")
     args = parser.parse_args()
 
@@ -448,6 +483,33 @@ def main() -> int:
         "SELECT name FROM sqlite_master WHERE type='table'"
     ).fetchall()}
     has_v2 = "session_v2" in existing_tables
+
+    # Version detection: with opencode v2+ the legacy `session` table is no
+    # longer written; its rows are either mirrored in session_v2 (safe to
+    # delete at any age) or v1-only (kept until they pass the cutoff).
+    oc_major, oc_label = detect_opencode_version(has_v2)
+    purge_v1 = not args.no_purge_v1 and oc_major >= 2 and has_v2
+
+    if purge_v1:
+        legacy_sub = ("SELECT id FROM session WHERE id IN (SELECT id FROM session_v2) "
+                      "OR time_updated < ?")
+    else:
+        legacy_sub = "SELECT id FROM session WHERE time_updated < ?"
+    legacy_params = (cutoff_ms,)
+    v2_sub = "SELECT id FROM session_v2 WHERE time_updated < ?"
+    v2_params = (cutoff_ms,)
+
+    # Sessions that cease to exist entirely (no surviving row in either
+    # table). Used for event_sequence cleanup and the magic-context sync so
+    # data belonging to sessions that stay alive is never touched.
+    if has_v2:
+        gone_sub = ("SELECT id FROM session_v2 WHERE time_updated < ? "
+                    "UNION SELECT id FROM session WHERE time_updated < ? "
+                    "AND id NOT IN (SELECT id FROM session_v2)")
+        gone_params = (cutoff_ms, cutoff_ms)
+    else:
+        gone_sub, gone_params = legacy_sub, legacy_params
+
     cascade_count = sum(
         1 for t in list(LEGACY_CASCADE_DEPENDENTS) + list(V2_CASCADE_DEPENDENTS)
         if t in existing_tables
@@ -456,36 +518,46 @@ def main() -> int:
     cur.execute("SELECT COUNT(*) FROM session")
     all_sessions = cur.fetchone()[0]
 
-    cur.execute("SELECT COUNT(*) FROM session WHERE time_updated < ?", (cutoff_ms,))
-    legacy_stale = cur.fetchone()[0]
+    cur.execute(f"SELECT COUNT(*) FROM session WHERE id IN ({legacy_sub})", legacy_params)
+    legacy_delete = cur.fetchone()[0]
     v2_stale = 0
     if has_v2:
-        cur.execute("SELECT COUNT(*) FROM session_v2 WHERE time_updated < ?", (cutoff_ms,))
+        cur.execute(f"SELECT COUNT(*) FROM session_v2 WHERE id IN ({v2_sub})", v2_params)
         v2_stale = cur.fetchone()[0]
 
+    kept_v1_only = 0
+    if purge_v1:
+        cur.execute(
+            "SELECT COUNT(*) FROM session WHERE id NOT IN (SELECT id FROM session_v2) "
+            "AND time_updated >= ?",
+            (cutoff_ms,),
+        )
+        kept_v1_only = cur.fetchone()[0]
+
     print(f"Database:      {args.db}")
+    print(f"opencode:      {oc_label}")
     print(f"Cutoff:        time_updated < 30 days ago ({cutoff_human})")
     print(f"Mode:          {'DELETE' if args.force else 'DRY-RUN (no changes)'}")
+    print(f"v1 purge:      {'enabled (mirrored legacy rows deleted at any age; fresh v1-only rows kept)' if purge_v1 else 'disabled'}")
     print(f"Total sessions (legacy table): {all_sessions}")
-    print(f"Stale sessions (legacy session): {legacy_stale}")
+    print(f"Legacy sessions to delete: {legacy_delete}")
     if has_v2:
         print(f"Stale sessions (session_v2):     {v2_stale}")
+    if purge_v1:
+        print(f"Fresh v1-only sessions kept (no v2 copy): {kept_v1_only}")
     print()
 
     print("Dependent rows that will cascade-delete (via session_id FK):")
-
-    legacy_sub = "SELECT id FROM session WHERE time_updated < ?"
     for table, col in LEGACY_CASCADE_DEPENDENTS.items():
         if table not in existing_tables:
             continue
-        cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({legacy_sub})", (cutoff_ms,))
+        cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({legacy_sub})", legacy_params)
         print(f"  {table} (legacy): {cur.fetchone()[0]}")
     if has_v2:
-        v2_sub = "SELECT id FROM session_v2 WHERE time_updated < ?"
         for table, col in V2_CASCADE_DEPENDENTS.items():
             if table not in existing_tables:
                 continue
-            cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({v2_sub})", (cutoff_ms,))
+            cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({v2_sub})", v2_params)
             print(f"  {table} (v2): {cur.fetchone()[0]}")
 
     print()
@@ -493,45 +565,35 @@ def main() -> int:
     for table, col in AGGREGATE_DEPENDENTS.items():
         if table not in existing_tables:
             continue
-        cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({legacy_sub})", (cutoff_ms,))
-        n = cur.fetchone()[0]
-        if has_v2:
-            v2_sub = "SELECT id FROM session_v2 WHERE time_updated < ?"
-            cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({v2_sub})", (cutoff_ms,))
-            n += cur.fetchone()[0]
-        print(f"  {table}: {n}")
+        cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} IN ({gone_sub})", gone_params)
+        print(f"  {table}: {cur.fetchone()[0]}")
     # event cascades from event_sequence, report it too (only if both tables exist)
     if "event" in existing_tables and "event_sequence" in existing_tables:
-        agg_sub = legacy_sub
-        agg_params = (cutoff_ms,)
-        if has_v2:
-            agg_sub = legacy_sub + " UNION SELECT id FROM session_v2 WHERE time_updated < ?"
-            agg_params = (cutoff_ms, cutoff_ms)
         cur.execute(
             f"SELECT COUNT(*) FROM event WHERE aggregate_id IN "
-            f"(SELECT aggregate_id FROM event_sequence WHERE aggregate_id IN ({agg_sub}))",
-            agg_params,
+            f"(SELECT aggregate_id FROM event_sequence WHERE aggregate_id IN ({gone_sub}))",
+            gone_params,
         )
         print(f"  event (cascades from event_sequence): {cur.fetchone()[0]}")
 
-    if args.list and (legacy_stale > 0 or v2_stale > 0):
+    if args.list and (legacy_delete > 0 or v2_stale > 0):
         print()
-        print(f"Sessions to delete (legacy {legacy_stale}, v2 {v2_stale}):")
+        print(f"Sessions to delete (legacy {legacy_delete}, v2 {v2_stale}):")
         if has_v2:
             cur.execute(
                 "SELECT 'legacy', id, title, datetime(time_updated/1000, 'unixepoch'), directory "
-                "FROM session WHERE time_updated < ? "
+                f"FROM session WHERE id IN ({legacy_sub}) "
                 "UNION ALL "
                 "SELECT 'v2', id, title, datetime(time_updated/1000, 'unixepoch'), directory "
-                "FROM session_v2 WHERE time_updated < ? "
+                f"FROM session_v2 WHERE id IN ({v2_sub}) "
                 "ORDER BY 3 ASC",
-                (cutoff_ms, cutoff_ms),
+                legacy_params + v2_params,
             )
         else:
             cur.execute(
                 "SELECT 'legacy', id, title, datetime(time_updated/1000, 'unixepoch'), directory "
-                "FROM session WHERE time_updated < ? ORDER BY 3 ASC",
-                (cutoff_ms,),
+                f"FROM session WHERE id IN ({legacy_sub}) ORDER BY 3 ASC",
+                legacy_params,
             )
         for src, sid, title, when, directory in cur.fetchall():
             title_short = (title or "").strip().replace("\n", " ")
@@ -541,17 +603,31 @@ def main() -> int:
             if directory:
                 print(f"           {directory}")
 
+    if args.list and purge_v1 and kept_v1_only > 0:
+        print()
+        print(f"Fresh v1-only sessions KEPT ({kept_v1_only}, younger than cutoff, no v2 copy):")
+        cur.execute(
+            "SELECT id, title, datetime(time_updated/1000, 'unixepoch'), directory "
+            "FROM session WHERE id NOT IN (SELECT id FROM session_v2) AND time_updated >= ? "
+            "ORDER BY time_updated DESC",
+            (cutoff_ms,),
+        )
+        for sid, title, when, directory in cur.fetchall():
+            title_short = (title or "").strip().replace("\n", " ")
+            if len(title_short) > 80:
+                title_short = title_short[:77] + "..."
+            print(f"  [ kept ] {when}  {sid:<36}  {title_short}")
+            if directory:
+                print(f"           {directory}")
+
     # Magic-context cross-check: preview in dry-run (subtracting sessions that
     # are about to be deleted), real sync after the opencode.db commit.
     mc_db_path = args.mc_db if args.mc_db else MC_DEFAULT_DB
 
     if not args.force:
-        pending_sub = "SELECT id FROM session WHERE time_updated < ?"
-        pending_params = (cutoff_ms,)
-        if has_v2:
-            pending_sub += " UNION SELECT id FROM session_v2 WHERE time_updated < ?"
-            pending_params = (cutoff_ms, cutoff_ms)
-        cur.execute(pending_sub, pending_params)
+        # Magic-context preview must see the post-deletion state: only
+        # sessions that cease to exist entirely (no surviving row anywhere).
+        cur.execute(gone_sub, gone_params)
         pending_deletes = {row[0] for row in cur.fetchall()}
         _, _, _, mc_conn = sync_magic_context(
             conn, mc_db_path, args, force=False, pending_deletes=pending_deletes
@@ -567,15 +643,18 @@ def main() -> int:
     print()
     print("Deleting...")
 
-    # Collect session IDs to delete (union of legacy and v2 tables) before
-    # starting the transaction.
-    stale_sub = "SELECT id FROM session WHERE time_updated < ?"
-    stale_params = (cutoff_ms,)
+    # Collect per-table delete sets before starting the transaction. The two
+    # tables are deleted independently so a session that is only stale on one
+    # side never loses its fresh row on the other side.
+    cur.execute(legacy_sub, legacy_params)
+    legacy_ids = sorted({row[0] for row in cur.fetchall()})
+    legacy_set = set(legacy_ids)
+    v2_ids = []
     if has_v2:
-        stale_sub += " UNION SELECT id FROM session_v2 WHERE time_updated < ?"
-        stale_params = (cutoff_ms, cutoff_ms)
-    cur.execute(stale_sub, stale_params)
-    stale_session_ids = sorted({row[0] for row in cur.fetchall()})
+        cur.execute(v2_sub, v2_params)
+        v2_ids = sorted({row[0] for row in cur.fetchall()})
+    v2_set = set(v2_ids)
+    stale_session_ids = sorted(legacy_set | v2_set)
     total_to_delete = len(stale_session_ids)
 
     if total_to_delete == 0:
@@ -594,8 +673,8 @@ def main() -> int:
     deleted_events = 0
     if "event_sequence" in existing_tables:
         deleted_events = conn.execute(
-            f"DELETE FROM event_sequence WHERE aggregate_id IN ({stale_sub})",
-            stale_params,
+            f"DELETE FROM event_sequence WHERE aggregate_id IN ({gone_sub})",
+            gone_params,
         ).rowcount
     print(f"  event_sequence: {deleted_events} rows (event cascades)")
 
@@ -611,15 +690,17 @@ def main() -> int:
 
     for i in range(0, total_to_delete, BATCH_SIZE):
         batch = stale_session_ids[i:i + BATCH_SIZE]
-        placeholders = ",".join("?" * len(batch))
-        legacy_rows += conn.execute(
-            f"DELETE FROM session WHERE id IN ({placeholders})",
-            batch,
-        ).rowcount
-        if has_v2:
+        legacy_batch = [sid for sid in batch if sid in legacy_set]
+        v2_batch = [sid for sid in batch if sid in v2_set]
+        if legacy_batch:
+            legacy_rows += conn.execute(
+                f"DELETE FROM session WHERE id IN ({','.join('?' * len(legacy_batch))})",
+                legacy_batch,
+            ).rowcount
+        if v2_batch:
             v2_rows += conn.execute(
-                f"DELETE FROM session_v2 WHERE id IN ({placeholders})",
-                batch,
+                f"DELETE FROM session_v2 WHERE id IN ({','.join('?' * len(v2_batch))})",
+                v2_batch,
             ).rowcount
         total_deleted += len(batch)
         elapsed = time.time() - start_time
